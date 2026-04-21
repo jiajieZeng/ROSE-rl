@@ -52,10 +52,28 @@ class Tracking:
         if "tracking" in default_backend or "wandb" in default_backend:
             import wandb
 
-            settings = None
+            wandb_settings = {}
             if config and config["trainer"].get("wandb_proxy", None):
-                settings = wandb.Settings(https_proxy=config["trainer"]["wandb_proxy"])
-            wandb.init(project=project_name, name=experiment_name, config=config, settings=settings)
+                wandb_settings["https_proxy"] = config["trainer"]["wandb_proxy"]
+            wandb_init_timeout = os.environ.get("WANDB_INIT_TIMEOUT", None)
+            if wandb_init_timeout:
+                wandb_settings["init_timeout"] = int(wandb_init_timeout)
+            settings = wandb.Settings(**wandb_settings) if wandb_settings else None
+            entity = os.environ.get("WANDB_ENTITY", None)
+            init_kwargs = {
+                "project": project_name,
+                "name": experiment_name,
+                "entity": entity,
+                "config": config,
+                "settings": settings,
+            }
+            wandb_run_id = os.environ.get("WANDB_RUN_ID", None)
+            wandb_resume = os.environ.get("WANDB_RESUME", None)
+            if wandb_run_id:
+                init_kwargs["id"] = wandb_run_id
+            if wandb_resume:
+                init_kwargs["resume"] = wandb_resume
+            wandb.init(**init_kwargs)
             self.logger["wandb"] = wandb
 
         if "mlflow" in default_backend:

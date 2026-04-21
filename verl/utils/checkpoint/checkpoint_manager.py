@@ -59,6 +59,7 @@ class BaseCheckpointManager:
             checkpoint_save_contents = ["model", "optimizer", "extra"]
         self.previous_global_step = None
         self.previous_saved_paths = []
+        self.preserved_saved_paths = set()
 
         self.model = model
         self.optimizer = optimizer
@@ -122,7 +123,14 @@ class BaseCheckpointManager:
     def load_checkpoint(self, local_path: str, hdfs_path: str = None, del_local_after_load: bool = False):
         raise NotImplementedError
 
-    def save_checkpoint(self, local_path: str, hdfs_path: str = None, global_step: int = 0, max_ckpt_to_keep: int = None):
+    def save_checkpoint(
+        self,
+        local_path: str,
+        hdfs_path: str = None,
+        global_step: int = 0,
+        max_ckpt_to_keep: int = None,
+        preserve_checkpoint: bool = False,
+    ):
         raise NotImplementedError
 
     @staticmethod
@@ -139,6 +147,43 @@ class BaseCheckpointManager:
             if not os.path.exists(abs_path):
                 continue
             shutil.rmtree(abs_path, ignore_errors=True)
+
+    def prune_old_checkpoints(self, incoming_path: str, max_ckpt_to_keep: int = None, preserve_checkpoint: bool = False):
+        if not (max_ckpt_to_keep and isinstance(max_ckpt_to_keep, int) and max_ckpt_to_keep > 0):
+            return
+
+        incoming_abs_path = os.path.abspath(incoming_path)
+        future_preserved_paths = set(self.preserved_saved_paths)
+        if preserve_checkpoint:
+            future_preserved_paths.add(incoming_abs_path)
+
+        future_unprotected_paths = [
+            os.path.abspath(path)
+            for path in self.previous_saved_paths
+            if os.path.abspath(path) not in future_preserved_paths
+        ]
+        existing_saved_paths = [os.path.abspath(path) for path in self.previous_saved_paths]
+        incoming_is_new_unprotected = incoming_abs_path not in existing_saved_paths and incoming_abs_path not in future_preserved_paths
+        excess = len(future_unprotected_paths) + (1 if incoming_is_new_unprotected else 0) - max_ckpt_to_keep
+        if excess <= 0:
+            return
+
+        paths_to_delete = future_unprotected_paths[:excess]
+        self.remove_previous_save_local_path(paths_to_delete)
+        deleted_paths = set(paths_to_delete)
+        self.previous_saved_paths = [
+            path for path in self.previous_saved_paths if os.path.abspath(path) not in deleted_paths
+        ]
+        self.preserved_saved_paths = {
+            path for path in self.preserved_saved_paths if os.path.abspath(path) not in deleted_paths
+        }
+
+    def register_saved_checkpoint(self, local_path: str, preserve_checkpoint: bool = False):
+        abs_path = os.path.abspath(local_path)
+        if preserve_checkpoint:
+            self.preserved_saved_paths.add(abs_path)
+        if abs_path not in [os.path.abspath(path) for path in self.previous_saved_paths]:
+            self.previous_saved_paths.append(abs_path)
 
     @staticmethod
     def local_mkdir(path):

@@ -179,6 +179,58 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, 
     return data, metrics
 
 
+DEFAULT_WANDB_METRIC_EXCLUDE_KEYS = {
+    "train_group/size_mean",
+    "train_group/size_min",
+    "train_group/size_max",
+    "train_reward/correct/max",
+    "train_reward/correct/min",
+    "train_reward/incorrect/max",
+    "train_reward/incorrect/min",
+    "train_correctness/correct_count",
+    "train_correctness/incorrect_count",
+    "prompt_length/max",
+    "prompt_length/min",
+    "prompt_length/clip_ratio",
+    "num_turns/min",
+    "num_turns/max",
+    "num_turns/mean",
+    "timing_s/start_profile",
+    "timing_s/stop_profile",
+    "timing_s/agent_loop/tool_calls/min",
+    "timing_s/agent_loop/tool_calls/max",
+    "timing_s/agent_loop/tool_calls/mean",
+    "timing_s/agent_loop/slowest/tool_calls",
+    "timing_s/agent_loop/slowest/prompt_length",
+    "timing_s/agent_loop/slowest/response_length",
+    "critic/score/max",
+    "critic/score/min",
+    "critic/rewards/max",
+    "critic/rewards/min",
+}
+
+DEFAULT_WANDB_METRIC_EXCLUDE_PREFIXES = (
+    "timing_per_token_ms/",
+)
+
+
+def filter_wandb_metrics(metrics: dict, config=None) -> dict:
+    trainer_config = {} if config is None else config.get("trainer", {})
+    if not bool(trainer_config.get("filter_wandb_metrics", True)):
+        return metrics
+
+    exclude_keys = set(DEFAULT_WANDB_METRIC_EXCLUDE_KEYS)
+    exclude_keys.update(trainer_config.get("wandb_metric_exclude_keys", []) or [])
+    exclude_prefixes = tuple(DEFAULT_WANDB_METRIC_EXCLUDE_PREFIXES) + tuple(
+        trainer_config.get("wandb_metric_exclude_prefixes", []) or []
+    )
+    return {
+        key: value
+        for key, value in metrics.items()
+        if key not in exclude_keys and not any(key.startswith(prefix) for prefix in exclude_prefixes)
+    }
+
+
 def compute_response_mask(data: DataProto):
     """Compute the attention mask for the response part of the sequence.
 
@@ -768,13 +820,16 @@ class RayPPOTrainer:
         sample_inputs = []
         sample_outputs = []
         sample_scores = []
-        # Collect generated response lengths across all validation batches (token-level, based on attention_mask)
-        sample_gen_lengths: list[int] = []
-        # Collect whether each response hit the max response length (clipped/truncated)
-        sample_gen_clipped: list[int] = []
+        sample_turns = []
+        sample_uids = []
 
         for test_data in self.val_dataloader:
             test_batch = DataProto.from_single_dict(test_data)
+
+            if "uid" not in test_batch.non_tensor_batch:
+                test_batch.non_tensor_batch["uid"] = np.array(
+                    [str(uuid.uuid4()) for _ in range(len(test_batch.batch))], dtype=object
+                )
 
             # repeat test batch (support per-dataset n)
             default_n = self.config.actor_rollout_ref.rollout.val_kwargs.n
@@ -825,6 +880,7 @@ class RayPPOTrainer:
             # TODO: Can we keep special tokens except for padding tokens?
             input_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in input_ids]
             sample_inputs.extend(input_texts)
+            sample_uids.extend(test_batch.non_tensor_batch["uid"])
 
             batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
             non_tensor_batch_keys_to_pop = ["raw_prompt_ids"]
@@ -935,23 +991,12 @@ class RayPPOTrainer:
             output_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in output_ids]
             sample_outputs.extend(output_texts)
 
-            # Collect response lengths (count of valid response tokens via attention_mask)
-            try:
-                max_response_length = output_ids.shape[-1]
-                response_mask = test_output_gen_batch.batch["attention_mask"][:, -max_response_length:].bool()
-                batch_lengths = response_mask.sum(dim=-1).cpu().tolist()
-                batch_clipped = (response_mask.sum(dim=-1) == max_response_length).to(torch.int).cpu().tolist()
-            except Exception:
-                # Fallback: approximate by non-pad token count in responses
-                pad_id = self.tokenizer.pad_token_id if hasattr(self.tokenizer, "pad_token_id") else 0
-                batch_lengths = (output_ids != pad_id).sum(dim=-1).cpu().tolist()
-                batch_clipped = [int(l == output_ids.shape[-1]) for l in batch_lengths]
-            sample_gen_lengths.extend(batch_lengths)
-            sample_gen_clipped.extend(batch_clipped)
-
             test_batch = test_batch.union(test_output_gen_batch)
+            test_batch.meta_info["validate"] = True
 
             # evaluate using reward_function
+            if self.val_reward_fn is None:
+                raise ValueError("val_reward_fn must be provided for validation.")
             result = self.val_reward_fn(test_batch, return_dict=True)
             reward_tensor = result["reward_tensor"]
 
@@ -963,19 +1008,16 @@ class RayPPOTrainer:
                 for key, lst in result["reward_extra_info"].items():
                     reward_extra_infos_dict[key].extend(lst)
 
-            # label metrics using data_source::variant if present
+            if "__num_turns__" in test_batch.non_tensor_batch:
+                sample_turns.append(test_batch.non_tensor_batch["__num_turns__"])
+
             data_sources_arr = test_batch.non_tensor_batch.get("data_source", None)
-            val_variant_arr = test_batch.non_tensor_batch.get("val_variant", None)
             if data_sources_arr is not None:
-                ds_list_for_metrics = data_sources_arr.tolist() if hasattr(data_sources_arr, "tolist") else list(data_sources_arr)
+                data_source_lst.append(
+                    data_sources_arr.tolist() if hasattr(data_sources_arr, "tolist") else list(data_sources_arr)
+                )
             else:
-                ds_list_for_metrics = ["unknown"] * reward_tensor.shape[0]
-            if val_variant_arr is not None:
-                var_list_for_metrics = val_variant_arr.tolist() if hasattr(val_variant_arr, "tolist") else list(val_variant_arr)
-                combined_labels = np.array([f"{str(ds)}::{str(v)}" for ds, v in zip(ds_list_for_metrics, var_list_for_metrics)], dtype=object)
-                data_source_lst.append(combined_labels)
-            else:
-                data_source_lst.append(np.array(ds_list_for_metrics, dtype=object))
+                data_source_lst.append(["unknown"] * reward_tensor.shape[0])
 
         self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
 
@@ -995,38 +1037,41 @@ class RayPPOTrainer:
 
         data_sources = np.concatenate(data_source_lst, axis=0)
 
-        data_src2var2metric2val = process_validation_metrics(data_sources, sample_inputs, reward_extra_infos_dict)
+        data_src2var2metric2val = process_validation_metrics(data_sources, sample_uids, reward_extra_infos_dict)
         metric_dict = {}
+        log_validation_aux_metrics = bool(self.config.trainer.get("log_validation_aux_metrics", True))
         for data_source, var2metric2val in data_src2var2metric2val.items():
             core_var = "acc" if "acc" in var2metric2val else "reward"
             for var_name, metric2val in var2metric2val.items():
                 n_max = max([int(name.split("@")[-1].split("/")[0]) for name in metric2val.keys()])
                 for metric_name, metric_val in metric2val.items():
-                    if (var_name == core_var) and any(metric_name.startswith(pfx) for pfx in ["mean", "maj", "best"]) and (f"@{n_max}" in metric_name):
+                    if core_var == "acc" and var_name == "reward" and not log_validation_aux_metrics:
+                        continue
+                    is_core_curve = (
+                        (var_name == core_var)
+                        and (
+                            metric_name.startswith("mean@")
+                            or metric_name.startswith("pass@")
+                            or (
+                                any(metric_name.startswith(pfx) for pfx in ["maj", "best"])
+                                and (f"@{n_max}" in metric_name)
+                            )
+                        )
+                    )
+                    if is_core_curve:
                         metric_sec = "val-core"
-                    # see pass@k metrics
-                    elif metric_name.startswith("pass"):
-                        metric_sec = "val-core"
+                    elif not log_validation_aux_metrics:
+                        continue
                     else:
                         metric_sec = "val-aux"
                     pfx = f"{metric_sec}/{data_source}/{var_name}/{metric_name}"
                     metric_dict[pfx] = metric_val
 
-        # Add generated length stats per data_source (mean/min/max) and overall mean
-        if len(sample_gen_lengths) == len(data_sources):
-            # Per data_source
-            for ds in np.unique(data_sources):
-                ds_mask = (data_sources == ds)
-                ds_lens = np.asarray(sample_gen_lengths, dtype=float)[ds_mask]
-                ds_clips = np.asarray(sample_gen_clipped, dtype=float)[ds_mask]
-                if ds_lens.size > 0:
-                    metric_dict[f"val-aux/{ds}/gen_length/mean"] = float(np.mean(ds_lens))
-                    metric_dict[f"val-aux/{ds}/gen_length/max"] = float(np.max(ds_lens))
-                    metric_dict[f"val-aux/{ds}/gen_length/min"] = float(np.min(ds_lens))
-                    metric_dict[f"val-aux/{ds}/gen_length/clip_ratio"] = float(np.mean(ds_clips))
-            # Overall mean across all data_sources
-            metric_dict["val-aux/all/gen_length/mean"] = float(np.mean(sample_gen_lengths))
-            metric_dict["val-aux/all/gen_length/clip_ratio"] = float(np.mean(sample_gen_clipped))
+        if log_validation_aux_metrics and len(sample_turns) > 0:
+            sample_turns = np.concatenate(sample_turns)
+            metric_dict["val-aux/num_turns/min"] = sample_turns.min()
+            metric_dict["val-aux/num_turns/max"] = sample_turns.max()
+            metric_dict["val-aux/num_turns/mean"] = sample_turns.mean()
 
         return metric_dict
 
@@ -1119,7 +1164,7 @@ class RayPPOTrainer:
                 worker_group=self.actor_rollout_wg,
             )
 
-    def _save_checkpoint(self):
+    def _save_checkpoint(self, preserve_checkpoint: bool = False):
         # path: given_path + `/global_step_{global_steps}` + `/actor`
         local_global_step_folder = os.path.join(self.config.trainer.default_local_dir, f"global_step_{self.global_steps}")
 
@@ -1134,12 +1179,24 @@ class RayPPOTrainer:
         max_actor_ckpt_to_keep = self.config.trainer.get("max_actor_ckpt_to_keep", None) if not remove_previous_ckpt_in_save else 1
         max_critic_ckpt_to_keep = self.config.trainer.get("max_critic_ckpt_to_keep", None) if not remove_previous_ckpt_in_save else 1
 
-        self.actor_rollout_wg.save_checkpoint(actor_local_path, actor_remote_path, self.global_steps, max_ckpt_to_keep=max_actor_ckpt_to_keep)
+        self.actor_rollout_wg.save_checkpoint(
+            actor_local_path,
+            actor_remote_path,
+            self.global_steps,
+            max_ckpt_to_keep=max_actor_ckpt_to_keep,
+            preserve_checkpoint=preserve_checkpoint,
+        )
 
         if self.use_critic:
             critic_local_path = os.path.join(local_global_step_folder, "critic")
             critic_remote_path = None if self.config.trainer.default_hdfs_dir is None else os.path.join(self.config.trainer.default_hdfs_dir, f"global_step_{self.global_steps}", "critic")
-            self.critic_wg.save_checkpoint(critic_local_path, critic_remote_path, self.global_steps, max_ckpt_to_keep=max_critic_ckpt_to_keep)
+            self.critic_wg.save_checkpoint(
+                critic_local_path,
+                critic_remote_path,
+                self.global_steps,
+                max_ckpt_to_keep=max_critic_ckpt_to_keep,
+                preserve_checkpoint=preserve_checkpoint,
+            )
 
         # save dataloader
         BaseCheckpointManager.local_mkdir(local_global_step_folder)
@@ -1263,7 +1320,9 @@ class RayPPOTrainer:
         num_gen_batches = 0
 
         for epoch in range(self.config.trainer.total_epochs):
+            epoch_had_steps = False
             for batch_dict in self.train_dataloader:
+                epoch_had_steps = True
                 do_profile = self.global_steps in self.config.trainer.profile_steps if self.config.trainer.profile_steps is not None else False
                 if do_profile:
                     self.actor_rollout_wg.start_profile()
@@ -1664,7 +1723,7 @@ class RayPPOTrainer:
                     metrics["train/num_gen_batches"] = num_gen_batches
 
                 # TODO: make a canonical logger that supports various backend
-                logger.log(data=metrics, step=self.global_steps)
+                logger.log(data=filter_wandb_metrics(metrics, self.config), step=self.global_steps)
 
                 # Reset filter_groups variables for next iteration
                 if self.config.algorithm.filter_groups.enable:
@@ -1686,6 +1745,18 @@ class RayPPOTrainer:
                         self.rm_wg.stop_profile()
 
                 if is_last_step:
+                    if self.val_reward_fn is not None and last_val_metrics is None:
+                        last_val_metrics = self._validate()
+                        logger.log(data=last_val_metrics, step=self.global_steps)
+                    self._save_checkpoint(preserve_checkpoint=True)
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
                     return
+
+            if epoch_had_steps:
+                if self.val_reward_fn is not None:
+                    val_metrics = self._validate()
+                    pprint(f"Epoch-end validation metrics: {val_metrics}")
+                    logger.log(data=val_metrics, step=self.global_steps)
+                preserve_epoch_checkpoints = bool(self.config.trainer.get("preserve_epoch_checkpoints", True))
+                self._save_checkpoint(preserve_checkpoint=preserve_epoch_checkpoints)

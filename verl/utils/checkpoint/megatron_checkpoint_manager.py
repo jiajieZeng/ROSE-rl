@@ -247,15 +247,23 @@ class MegatronCheckpointManager(BaseCheckpointManager):
             except Exception as e:
                 log_with_rank(f"remove local resume ckpt file after loading failed, exception {e} will be ignored", rank=self.rank, logger=logger)
 
-    def save_checkpoint(self, local_path: str, hdfs_path: str = None, global_step: int = 0, max_ckpt_to_keep=None):
+    def save_checkpoint(
+        self,
+        local_path: str,
+        hdfs_path: str = None,
+        global_step: int = 0,
+        max_ckpt_to_keep=None,
+        preserve_checkpoint: bool = False,
+    ):
         # record the previous global step
         self.previous_global_step = global_step
 
         # remove previous local_path
-        if max_ckpt_to_keep and isinstance(max_ckpt_to_keep, int) and max_ckpt_to_keep > 0 and len(self.previous_saved_paths) >= max_ckpt_to_keep:
-            keep_start = len(self.previous_saved_paths) - max_ckpt_to_keep + 1
-            self.remove_previous_save_local_path(self.previous_saved_paths[:keep_start])
-            self.previous_saved_paths = self.previous_saved_paths[keep_start:]
+        self.prune_old_checkpoints(
+            incoming_path=local_path,
+            max_ckpt_to_keep=max_ckpt_to_keep,
+            preserve_checkpoint=preserve_checkpoint,
+        )
 
         local_path = self.local_mkdir(local_path)
 
@@ -356,4 +364,4 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                     torch.save(state_dict, optimizer_scheduler_path)
                     log_with_rank(f"Saved optimizer scheduler state to {optimizer_scheduler_path}", rank=self.rank, logger=logger, log_only_rank_0=True)
 
-        self.previous_saved_paths.append(local_path)
+        self.register_saved_checkpoint(local_path, preserve_checkpoint=preserve_checkpoint)
